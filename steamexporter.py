@@ -32,6 +32,7 @@ try:
     import requests
     import typer
     import questionary
+    from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
     from prompt_toolkit.keys import Keys
     from rich.console import Console, Group
     from rich.live import Live
@@ -1499,10 +1500,16 @@ _BACK = object()
 
 def _ask(question, allow_back: bool = False):
     """Run a prompt, making Esc go back when the caller has a previous step."""
-    @question.application.key_bindings.add(Keys.Escape, eager=True)
+    escape_bindings = KeyBindings()
+
+    @escape_bindings.add(Keys.Escape, eager=True)
     def escape(event):
         event.app.exit(result=_BACK if allow_back else None)
 
+    # Text prompts expose read-only merged bindings, so merge instead of adding.
+    question.application.key_bindings = merge_key_bindings(
+        [question.application.key_bindings, escape_bindings]
+    )
     answer = question.ask()
     if answer is None:
         console.print("[yellow]Cancelled.[/]")
@@ -1976,10 +1983,13 @@ def cli(
         except Exception as e:
             # prompt_toolkit needs a real console; mintty/Git Bash and some CI
             # terminals cannot provide one.
-            exporter.logger.debug(f"Interactive menu unavailable: {e!r}")
-            console.print(f"[red]The interactive menu cannot run in this terminal.[/] ({e})")
-            console.print("Run it from Windows Terminal, PowerShell or cmd, or use the "
-                          "flags directly - see [cyan]--help[/].")
+            exporter.logger.debug("Interactive session failed", exc_info=True)
+            console.print("[red]Interactive mode stopped because of an error:[/]", end=" ")
+            console.print(str(e) or repr(e), markup=False)
+            console.print("Git Bash and similar terminals may not support the menu; try Windows "
+                          "Terminal, PowerShell or cmd.")
+            console.print("You can also use the flags directly - see [cyan]--help[/].")
+            console.print(f"[dim]Log: {exporter.log_file}[/]")
             raise typer.Exit(2)
 
     with console.status("[cyan]Scanning Steam recordings...[/]"):

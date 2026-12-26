@@ -3,10 +3,17 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import pytest
+import questionary
 import steamexporter
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from typer.testing import CliRunner
+
+ENTER = "\r"
+ESCAPE = "\x1b"
+DOWN = "\x1b[B"
 
 
 def stub_logging(exporter, verbose=False):
@@ -114,19 +121,73 @@ class InteractiveSessionTests(unittest.TestCase):
         )
 
 
-class PromptNavigationTests(unittest.TestCase):
-    def test_escape_returns_back_sentinel(self):
-        with create_pipe_input() as pipe_input:
-            question = steamexporter.questionary.select(
-                "Test prompt",
-                choices=["One", "Two"],
-                input=pipe_input,
-                output=DummyOutput(),
-            )
-            pipe_input.send_text("\x1b")
-            answer = steamexporter._ask(question, allow_back=True)
+@pytest.fixture
+def terminal():
+    """Run real prompts against scripted key presses."""
+    with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+        yield keys
 
-        self.assertIs(answer, steamexporter._BACK)
+
+PROMPTS = {
+    "select": (lambda: questionary.select("Test", choices=["One", "Two"]), "One"),
+    "checkbox": (lambda: questionary.checkbox("Test", choices=["One", "Two"]), []),
+    "path": (lambda: questionary.path("Test", default="folder"), "folder"),
+    "confirm": (lambda: questionary.confirm("Test", default=False), False),
+}
+
+
+@pytest.mark.parametrize("make_prompt, default", PROMPTS.values(), ids=PROMPTS.keys())
+def test_every_prompt_type_handles_enter_and_escape(terminal, make_prompt, default):
+    terminal.send_text(ENTER)
+    assert steamexporter._ask(make_prompt()) == default
+
+    terminal.send_text(ESCAPE)
+    assert steamexporter._ask(make_prompt(), allow_back=True) is steamexporter._BACK
+
+    terminal.send_text(ESCAPE)
+    with pytest.raises(steamexporter.typer.Exit):
+        steamexporter._ask(make_prompt())
+
+
+def test_export_menu_runs_with_real_prompts(terminal, exporter, steam_tree, output_dir):
+    clip = steam_tree.add_clip("bg_570_20250102_030405", kind="video")
+    # action, media, scope, output (Esc back to scope), scope, output,
+    # layout, workers, delete, confirm
+    terminal.send_text(ENTER * 3 + ESCAPE + ENTER * 6)
+
+    with patch("steamexporter.run_export", return_value=0) as run_export:
+        result = steamexporter.interactive_session(
+            exporter, str(steam_tree), str(output_dir), show_progress=False
+        )
+
+    assert result == 0
+    run_export.assert_called_once_with(exporter, [str(clip)], str(output_dir), False, False)
+
+
+def test_cleanup_menu_runs_with_real_prompts(terminal, exporter, steam_tree, output_dir):
+    clip = steam_tree.add_clip("bg_570_20250102_030405", kind="video")
+    # move to cleanup, then action, media, scope, output, dry run
+    terminal.send_text(DOWN * 2 + ENTER * 5)
+
+    with patch("steamexporter.run_cleanup", return_value=0) as run_cleanup:
+        result = steamexporter.interactive_session(
+            exporter, str(steam_tree), str(output_dir), show_progress=False
+        )
+
+    assert result == 0
+    run_cleanup.assert_called_once_with(exporter, [str(clip)], str(output_dir), True, False)
+
+
+def test_menu_error_reports_the_cause_and_log(config_dir, steam_tree, monkeypatch):
+    monkeypatch.setattr(steamexporter.SteamGameRecordingExporter, "setup_logging", stub_logging)
+    with patch("steamexporter.sys") as fake_sys, \
+            patch("steamexporter.interactive_session", side_effect=RuntimeError("menu broke")):
+        fake_sys.stdin.isatty.return_value = fake_sys.stdout.isatty.return_value = True
+        result = CliRunner().invoke(steamexporter.app, ["--userdata-path", str(steam_tree)])
+
+    assert result.exit_code == 2, result.output
+    assert "menu broke" in result.output
+    assert "test.log" in result.output
 
 
 class SettingsTests(unittest.TestCase):
